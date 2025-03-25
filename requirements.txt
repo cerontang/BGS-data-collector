@@ -1,0 +1,32 @@
+--extra-index-url https://corporateroot.pkgs.visualstudio.com/_packaging/rhdhv-py/pypi/simple/
+
+# BASE
+artifacts-keyring
+jupyterlab==4.3.5
+rhdhv-geo >=0.1.53
+datafusr-py-base==1.5.4
+specklepy==2.17.17
+
+nbformat
+nbconvert
+ipywidgets
+gitpython
+
+# PACKAGES
+rhdhv-report==2.0.5
+rhdhv-plaxis-post-processing>=0.6.7
+rhdhv-jupyterlab-snippets>=0.4.9
+rhdhv-widgets>=0.0.8
+
+# ADD
+IPython
+ipympl
+
+matplotlib>=3.6.1
+numpy>=1.24.2
+pandas>=2.2.3
+
+
+
+
+
