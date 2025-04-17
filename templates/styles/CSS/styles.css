@@ -1,0 +1,13 @@
+.style_section_title {
+    font-weight: bold;
+    font-size: 15px
+}
+.style_dashboard_title {
+    font-weight: bold;
+    border-top: 1px solid black;
+    border-bottom: 1px solid black;
+    font-size: 17.5px
+}
+.style_bounded_box_output {
+    background-color: lightgrey;
+}

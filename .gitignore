@@ -1,1 +1,6 @@
-/templates/header/.ipynb_checkpoints/
+/.idea
+.ipynb_checkpoints
+*/.ipynb_checkpoints/*
+
+__pycache__/
+.idea/GEO_Dashboards.iml
