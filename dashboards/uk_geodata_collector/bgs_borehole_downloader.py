@@ -1,0 +1,754 @@
+import os
+import json
+import pandas as pd
+import time
+import requests
+import atexit
+from IPython.display import display, HTML
+import ipywidgets as widgets
+from ipyleaflet import Map, basemaps, basemap_to_tiles, DrawControl, LayerGroup, CircleMarker, Popup
+from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
+from pathlib import Path
+import threading
+
+# Global variables
+selected_bbox = None
+current_df = None
+bbox_received = False
+bbox_file_path = os.path.join(os.getcwd(), 'bbox_status.json')
+map_widget = None
+draw_control = None
+map_output = None
+borehole_layer = None
+last_bounds = None
+last_zoom = 0
+borehole_cache = {}
+update_timer = None
+
+
+def get_downloads_path():
+    """Get the user's downloads folder path, accounting for VM environment"""
+    # For VM/JupyterHub environment, try multiple common paths
+    possible_paths = [
+        Path.home() / "Downloads",  # Standard user downloads folder
+        Path("/home/jovyan/Downloads"),  # Common JupyterHub path
+        Path("/home") / os.environ.get('USER', 'user') / "Downloads",  # Linux user downloads
+        Path.cwd() / "downloads",  # Fallback to current directory
+        Path.cwd()  # Final fallback
+    ]
+
+    for path in possible_paths:
+        try:
+            if path.exists() or path.parent.exists():
+                path.mkdir(exist_ok=True)
+                return str(path)
+        except:
+            continue
+
+    # If all else fails, use current directory
+    return str(Path.cwd())
+
+
+def save_bbox_status(bbox):
+    """Save bbox status to a file for persistence between notebook runs"""
+    with open(bbox_file_path, 'w') as f:
+        json.dump({
+            'selected': True,
+            'bbox': bbox
+        }, f)
+
+
+def load_bbox_status():
+    """Load bbox status from file"""
+    global selected_bbox, bbox_received
+
+    if os.path.exists(bbox_file_path):
+        try:
+            with open(bbox_file_path, 'r') as f:
+                data = json.load(f)
+                selected_bbox = tuple(data['bbox'])
+                bbox_received = data['selected']
+                return True
+        except Exception as e:
+            pass  # Reduced logging
+
+    return False
+
+
+def bounds_are_similar(bounds1, bounds2, tolerance=0.005):
+    """Check if bounds are similar enough to avoid refetching"""
+    if not bounds1 or not bounds2:
+        return False
+
+    try:
+        # Calculate rough distance between bounds
+        lat_diff = abs(bounds1[0][0] - bounds2[0][0]) + abs(bounds1[1][0] - bounds2[1][0])
+        lng_diff = abs(bounds1[0][1] - bounds2[0][1]) + abs(bounds1[1][1] - bounds2[1][1])
+
+        return lat_diff < tolerance and lng_diff < tolerance
+    except:
+        return False
+
+
+def fetch_boreholes_for_current_view(bounds_data, zoom_level):
+    """Fetch borehole data for the current map view"""
+    global borehole_cache, last_bounds, last_zoom
+
+    try:
+        # Don't show boreholes if zoomed out too far
+        if zoom_level < 8:
+            return []
+
+        # Check if we can use cached data or skip update
+        if (zoom_level == last_zoom and bounds_are_similar(bounds_data, last_bounds)):
+            return None  # No update needed
+
+        # bounds_data should be in format [[south, west], [north, east]]
+        if not bounds_data or len(bounds_data) != 2 or len(bounds_data[0]) != 2:
+            return []
+
+        south, west = bounds_data[0]
+        north, east = bounds_data[1]
+
+        # Validate bounds
+        if not (-90 <= south <= 90 and -90 <= north <= 90 and -180 <= west <= 180 and -180 <= east <= 180):
+            return []
+
+        # Create cache key
+        cache_key = f"{south:.3f},{west:.3f},{north:.3f},{east:.3f}_{zoom_level}"
+
+        # Check cache first
+        if cache_key in borehole_cache:
+            last_bounds = bounds_data
+            last_zoom = zoom_level
+            return borehole_cache[cache_key]
+
+        # Add small buffer
+        lat_buffer = (north - south) * 0.05
+        lng_buffer = (east - west) * 0.05
+
+        bbox = [
+            west - lng_buffer,  # min_lng
+            south - lat_buffer,  # min_lat
+            east + lng_buffer,   # max_lng
+            north + lat_buffer   # max_lat
+        ]
+
+        # Adjust limit based on zoom level
+        limit = 500
+        if zoom_level >= 12:
+            limit = 1000
+        elif zoom_level >= 15:
+            limit = 1500
+
+        base_url = "https://ogcapi.bgs.ac.uk"
+        endpoint = "/collections/onshoreboreholeindex/items"
+
+        params = {
+            'bbox': f'{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}',
+            'limit': str(limit),
+            'f': 'json',
+            'properties': 'reference,name,scan_url'
+        }
+
+        headers = {
+            'Accept-Encoding': 'gzip',
+            'Content-Type': 'application/x-www-form-urlencoded'
+        }
+
+        url = f"{base_url}{endpoint}"
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+
+        content = response.json()
+        features = content.get('features', [])
+
+        # Convert to simple list of borehole data
+        boreholes = []
+        for feature in features:
+            props = feature.get('properties', {})
+            geom = feature.get('geometry', {})
+            coords = geom.get('coordinates', [])
+
+            if len(coords) >= 2:
+                # BGS API returns [longitude, latitude] in WGS84
+                lng, lat = coords[0], coords[1]
+
+                # Validate coordinates
+                if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+                    continue
+
+                # Quick viewport check (with tolerance)
+                if (south - 0.01) <= lat <= (north + 0.01) and (west - 0.01) <= lng <= (east + 0.01):
+                    pdf_available = 'Available' if (
+                        props.get('scan_url') and
+                        props.get('scan_url') != 'Not Available' and
+                        'http://shop.bgs.ac.uk/GeoRecords' not in str(props.get('scan_url', ''))
+                    ) else 'Not Available'
+
+                    borehole = {
+                        'reference': props.get('reference', 'Unknown'),
+                        'name': props.get('name', 'Unknown'),
+                        'lat': lat,
+                        'lng': lng,
+                        'pdf_available': pdf_available
+                    }
+                    boreholes.append(borehole)
+
+        # Cache the result (limit cache size)
+        borehole_cache[cache_key] = boreholes
+        if len(borehole_cache) > 10:
+            # Remove oldest entries
+            old_keys = list(borehole_cache.keys())[:5]
+            for key in old_keys:
+                del borehole_cache[key]
+
+        # Update tracking variables
+        last_bounds = bounds_data
+        last_zoom = zoom_level
+
+        return boreholes
+
+    except Exception as e:
+        return []
+
+
+def update_boreholes_on_map():
+    """Update boreholes displayed on the map based on current view"""
+    global map_widget, borehole_layer
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    try:
+        # Get current map bounds and zoom
+        bounds = map_widget.bounds
+        zoom = map_widget.zoom
+
+        # Fetch boreholes for current view
+        boreholes = fetch_boreholes_for_current_view(bounds, zoom)
+
+        if boreholes is None:
+            return  # No update needed
+
+        if not boreholes:
+            # Clear markers if no boreholes or zoomed out too far
+            borehole_layer.clear_layers()
+            return
+
+        # Clear existing markers
+        borehole_layer.clear_layers()
+
+        # Add markers for each borehole
+        for borehole in boreholes:
+            try:
+                lat, lng = borehole['lat'], borehole['lng']
+
+                # Create a marker with color based on PDF availability
+                color = "#1f78b4" if borehole['pdf_available'] == 'Available' else "#cccccc"
+
+                marker = CircleMarker(
+                    location=(lat, lng),
+                    radius=3,
+                    color="#000",
+                    weight=1,
+                    fill_color=color,
+                    fill_opacity=0.8,
+                    opacity=1
+                )
+
+                # Add popup with borehole information (only if zoomed in enough)
+                if zoom >= 12:
+                    popup_content = f"""
+                    <div style="width: 200px;">
+                        <strong>Reference:</strong> {borehole['reference']}<br>
+                        <strong>Name:</strong> {borehole['name']}<br>
+                        <strong>PDF:</strong> {borehole['pdf_available']}
+                    </div>
+                    """
+
+                    popup = Popup(
+                        location=(lat, lng),
+                        child=HTMLWidget(popup_content),
+                        close_button=True,
+                        auto_close=True,
+                        close_on_escape_key=True
+                    )
+
+                    marker.popup = popup
+
+                borehole_layer.add_layer(marker)
+
+            except Exception as e:
+                continue  # Skip problematic markers
+
+    except Exception as e:
+        pass  # Reduced error logging
+
+
+def debounced_update():
+    """Debounced update function"""
+    global update_timer
+
+    # Cancel existing timer
+    if update_timer:
+        update_timer.cancel()
+
+    # Set new timer
+    update_timer = threading.Timer(0.8, update_boreholes_on_map)
+    update_timer.daemon = True
+    update_timer.start()
+
+
+def create_map_widget():
+    """Create an interactive map widget for the notebook"""
+    global map_widget, draw_control, map_output, borehole_layer
+
+    # Output widget to display the map
+    map_output = Output(layout=Layout(width='100%', height='500px'))
+
+    with map_output:
+        # Base map
+        map_widget = Map(
+            center=(52.5, -1.5),
+            zoom=6,
+            scroll_wheel_zoom=True,
+            basemap=basemap_to_tiles(basemaps.OpenStreetMap.Mapnik),
+            layout=Layout(width='100%', height='500px')
+        )
+
+        # Initialize the draw control for rectangles
+        draw_control = DrawControl(
+            rectangle={"shapeOptions": {"color": "#3388ff", "weight": 2, "fillOpacity": 0.1}},
+            polygon={},
+            circlemarker={},
+            circle={},
+            marker={},
+            polyline={},
+            edit=True
+        )
+
+        # Create a layer group for boreholes
+        borehole_layer = LayerGroup()
+        map_widget.add_layer(borehole_layer)
+        map_widget.add_control(draw_control)
+
+        # Set up event handlers for map interaction with reduced frequency
+        def handle_interaction(change):
+            debounced_update()
+
+        # Connect the event handlers
+        map_widget.observe(handle_interaction, names='bounds')
+        map_widget.observe(handle_interaction, names='zoom')
+
+        # Initial load of boreholes after map is ready
+        def initial_load():
+            time.sleep(1.5)
+            update_boreholes_on_map()
+
+        thread = threading.Thread(target=initial_load)
+        thread.daemon = True
+        thread.start()
+
+        display(map_widget)
+
+    return map_output
+
+
+def on_draw(event, draw_control, info_output):
+    """Handle drawing events on the map"""
+    global selected_bbox, bbox_received, current_df
+
+    last_draw = draw_control.last_draw
+
+    if last_draw['geometry']['type'] == 'Polygon':
+        # Extract the rectangle coordinates
+        coords = last_draw['geometry']['coordinates'][0]
+
+        # Calculate the bounding box from polygon corners
+        lngs = [coord[0] for coord in coords]
+        lats = [coord[1] for coord in coords]
+
+        min_lng = min(lngs)
+        min_lat = min(lats)
+        max_lng = max(lngs)
+        max_lat = max(lats)
+
+        # Set the global bbox variables
+        selected_bbox = (min_lng, min_lat, max_lng, max_lat)
+        bbox_received = True
+
+        # Clear any existing data when new bbox is selected
+        current_df = None
+
+        # Save bbox status to file for persistence
+        save_bbox_status(selected_bbox)
+
+        # Update the info output
+        info_output.clear_output()
+        with info_output:
+            display(HTMLWidget(f"""
+            <div style="background-color: #f0f0f0; padding: 10px; border-radius: 5px;">
+                <strong>Selected Area:</strong><br>
+                Min Longitude: {min_lng:.6f}<br>
+                Min Latitude: {min_lat:.6f}<br>
+                Max Longitude: {max_lng:.6f}<br>
+                Max Latitude: {max_lat:.6f}
+            </div>
+            """))
+
+
+def launch_map():
+    """Create and display a map widget in the notebook
+
+    Returns:
+        tuple: (success, message, widgets)
+    """
+    global map_widget, draw_control, selected_bbox, bbox_received, current_df
+
+    # Reset all state
+    selected_bbox = None
+    bbox_received = False
+    current_df = None
+
+    # Remove any existing bbox file
+    if os.path.exists(bbox_file_path):
+        os.remove(bbox_file_path)
+
+    try:
+        # Create the map widget
+        map_output = create_map_widget()
+
+        # Output for displaying selection information
+        info_output = Output(layout=Layout(width='100%'))
+
+        # Create the confirm button
+        confirm_button = Button(
+            description='Confirm Selection',
+            button_style='success',
+            disabled=False,
+            layout=Layout(width='150px')
+        )
+
+        # Define what happens when a shape is drawn
+        def handle_draw(self, action, geo_json):
+            on_draw(None, draw_control, info_output)
+            confirm_button.disabled = False
+
+        # Connect the draw event
+        draw_control.on_draw(handle_draw)
+
+        # Define what happens when the confirm button is clicked
+        def on_confirm_clicked(b):
+            if selected_bbox is None:
+                with info_output:
+                    info_output.clear_output()
+                    display(HTMLWidget("<div style='color: red;'>Please draw a rectangle on the map first!</div>"))
+                return
+
+            with info_output:
+                info_output.clear_output()
+                display(HTMLWidget(f"""
+                <div style="background-color: #e6f0e6; padding: 10px; border-radius: 5px;">
+                    <strong>Selection Confirmed!</strong><br>
+                    Bounding Box: {selected_bbox[0]:.4f}, {selected_bbox[1]:.4f}, {selected_bbox[2]:.4f}, {selected_bbox[3]:.4f}<br>
+                    <em>You can now click 'View Data' to download borehole information.</em>
+                </div>
+                """))
+
+            # Set the flag to indicate bbox has been received
+            global bbox_received
+            bbox_received = True
+
+            # Save bbox status to file for persistence
+            save_bbox_status(selected_bbox)
+
+            # Trigger a notification that bbox is now available
+            # This will be picked up by the notebook to enable buttons
+            print(f"BBOX_CONFIRMED: {selected_bbox}")
+
+        # Connect the confirm button click event
+        confirm_button.on_click(on_confirm_clicked)
+
+        # Put all components together
+        map_container = VBox([
+            HTMLWidget("<h3>Navigate the map to see borehole locations, then draw a rectangle to select your area</h3>"),
+            HTMLWidget("<p><strong>Blue dots:</strong> Boreholes with PDF scans | <strong>Gray dots:</strong> Boreholes without PDFs</p>"),
+            HTMLWidget("<p><em>Borehole points appear when zoomed in (zoom level 8+). Use edit tool to modify selection.</em></p>"),
+            map_output,
+            info_output,
+            confirm_button
+        ])
+
+        return True, "Map created. Navigate to see boreholes, then select an area by drawing a rectangle.", map_container
+
+    except Exception as e:
+        return False, f"Error creating map: {e}", None
+
+
+def is_bbox_selected():
+    """Check if a bounding box has been selected"""
+    global bbox_received, selected_bbox
+
+    # First check our in-memory flag
+    if bbox_received and selected_bbox is not None:
+        return True
+
+    # If not set in memory, check if we have a saved status
+    if load_bbox_status():
+        return True
+
+    return False
+
+
+def reset_bbox_status():
+    """Reset the bbox received flag"""
+    global bbox_received, selected_bbox, current_df
+    bbox_received = False
+    selected_bbox = None
+    current_df = None
+
+    if os.path.exists(bbox_file_path):
+        os.remove(bbox_file_path)
+
+
+def get_selected_bbox():
+    """Get the currently selected bounding box"""
+    global selected_bbox, bbox_received
+
+    # If we don't have a bbox in memory, try to load from file
+    if not bbox_received or selected_bbox is None:
+        load_bbox_status()
+
+    return selected_bbox
+
+
+def get_bbox_confirmation_status():
+    """Get the current bbox confirmation status for UI updates"""
+    global bbox_received, selected_bbox
+    return bbox_received and selected_bbox is not None
+
+
+def enable_ui_buttons():
+    """Function to be called from notebook to enable buttons after bbox confirmation"""
+    return get_bbox_confirmation_status()
+
+
+def direct_requests_call(bbox=None, limit=100, status_callback=None):
+    """
+    Downloads all borehole data within a bounding box using pagination,
+    processes the JSON, and returns DataFrame.
+
+    Args:
+        bbox: Tuple of (minLon, minLat, maxLon, maxLat) or None to use the selected_bbox
+        limit: Maximum number of records per request
+        status_callback: Optional callback function for status updates
+
+    Returns:
+        tuple: (DataFrame, error_message or None)
+    """
+    global current_df
+
+    # If bbox is not specified, use the selected bbox
+    if bbox is None:
+        bbox = get_selected_bbox()
+
+    if bbox is None:
+        return None, "No bounding box selected. Please launch the map and select an area first."
+
+    base_url = "https://ogcapi.bgs.ac.uk"
+    endpoint = "/collections/onshoreboreholeindex/items"
+    all_data = []  # Store all data across pages
+    offset = 0
+
+    headers = {
+        'Accept-Encoding': 'gzip',
+        'Content-Type': 'application/x-www-form-urlencoded'
+    }
+
+    try:
+        if status_callback:
+            status_callback("Downloading borehole data...")
+
+        while True:
+            params = {
+                'bbox': f'{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}',
+                'limit': str(limit),
+                'f': 'json',
+                'properties': 'reference,name,grid_ref,easting,northing,length,scan_url,ags_log_url',
+                'offset': str(offset)
+            }
+
+            url = f"{base_url}{endpoint}"
+            response = requests.get(url, params=params, headers=headers)
+            response.raise_for_status()
+
+            if status_callback:
+                status_callback(f"Downloading data... (Offset: {offset})")
+
+            content = response.json()
+
+            features = content.get('features', [])
+            if not features:
+                break  # Exit the loop if there are no more features
+
+            all_data.extend([feature['properties'] for feature in features])
+
+            offset += limit  # Increment the offset for the next request
+            # Be nice to the server
+            time.sleep(0.5)
+
+        if all_data:
+            df = pd.DataFrame(all_data)
+
+            # Add PDF availability column to make it clear which boreholes have PDFs
+            df['pdf_available'] = df['scan_url'].apply(lambda x:
+                "Available" if pd.notna(x) and x != "Not Available" and
+                                "http://shop.bgs.ac.uk/GeoRecords" not in str(x) else "Not Available")
+
+            # Count available PDFs
+            available_pdfs = df[df['pdf_available'] == "Available"].shape[0]
+
+            if status_callback:
+                status_callback(f"Download complete. {len(df)} records retrieved ({available_pdfs} with PDFs)")
+
+            # Store the current dataframe for later use
+            current_df = df
+
+            # Return the dataframe for further use
+            return df, None
+        else:
+            if status_callback:
+                status_callback("No borehole records found in the selected area.")
+            return None, "No borehole records found in the selected area."
+
+    except requests.exceptions.RequestException as e:
+        error_msg = f"Download error: {e}"
+        if status_callback:
+            status_callback(error_msg)
+        return None, error_msg
+
+
+def download_pdf(url, output_path=None):
+    """Downloads a PDF from the given URL.
+
+    Args:
+        url: The URL of the PDF to download
+        output_path: Optional path to save the PDF
+
+    Returns:
+        tuple: (success, message, data) where data contains the binary PDF if successful
+    """
+    try:
+        if url is None or pd.isna(url) or "Not Available" in str(url) or "http://shop.bgs.ac.uk/GeoRecords" in str(url):
+            return False, "This borehole scan is not available for download.", None
+
+        response = requests.get(url, stream=True)
+        response.raise_for_status()  # Raise HTTPError for bad responses (4xx or 5xx)
+
+        content = response.content
+
+        # If output path is provided, save there
+        if output_path:
+            with open(output_path, 'wb') as f:
+                f.write(content)
+            return True, f"PDF saved to {output_path}", content
+
+        # Otherwise just return the content
+        return True, "PDF retrieved successfully", content
+
+    except requests.exceptions.RequestException as e:
+        return False, f"Failed to download PDF: {e}", None
+    except Exception as e:
+        return False, f"An error occurred: {e}", None
+
+
+def save_dataframe_to_csv(df, filepath):
+    """Save a DataFrame to CSV file
+
+    Args:
+        df: DataFrame to save
+        filepath: Path to save the CSV file
+
+    Returns:
+        tuple: (success, message)
+    """
+    try:
+        df.to_csv(filepath, index=False)
+        return True, f"Data saved to {filepath}"
+    except Exception as e:
+        return False, f"Error saving CSV: {e}"
+
+
+def get_current_data():
+    """Return the current dataframe"""
+    global current_df
+    return current_df
+
+
+def bulk_download_pdfs(status_callback=None):
+    """
+    Download all available PDFs to the user's downloads folder
+
+    Args:
+        status_callback: Callback for status updates
+
+    Returns:
+        tuple: (success_count, failed_count, message, download_path)
+    """
+    global current_df
+
+    if current_df is None or len(current_df) == 0:
+        return 0, 0, "No borehole data available", ""
+
+    # Filter to PDFs that are available
+    pdf_df = current_df[current_df['pdf_available'] == "Available"]
+
+    if len(pdf_df) == 0:
+        return 0, 0, "No PDFs available for download", ""
+
+    # Get downloads folder path
+    downloads_path = get_downloads_path()
+
+    # Create a timestamped subfolder for this download batch
+    from datetime import datetime
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    download_folder = os.path.join(downloads_path, f"borehole_pdfs_{timestamp}")
+
+    try:
+        os.makedirs(download_folder, exist_ok=True)
+    except Exception as e:
+        return 0, 0, f"Could not create download folder: {e}", ""
+
+    # Download each PDF
+    successful = 0
+    failed = 0
+
+    for idx, row in pdf_df.iterrows():
+        if status_callback:
+            status_callback(f"Downloading {row['reference']} ({idx + 1}/{len(pdf_df)})")
+
+        # Create safe filename
+        filename = str(row['reference']).replace("/", "_").replace("\\", "_").replace(":", "_") + ".pdf"
+        output_path = os.path.join(download_folder, filename)
+
+        # Download the PDF
+        success, _, _ = download_pdf(row['scan_url'], output_path)
+
+        if success:
+            successful += 1
+        else:
+            failed += 1
+
+    return successful, failed, f"Downloaded {successful} PDFs. {failed} failed.", download_folder
+
+
+def cleanup():
+    """Clean up resources when closing"""
+    global update_timer
+    if update_timer:
+        update_timer.cancel()
+
+
+# Register cleanup to run when Python exits
+atexit.register(cleanup)
