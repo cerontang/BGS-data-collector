@@ -47,12 +47,12 @@ ipympl = ">=0.9.7"
 
 rhdhv-report = {version =  ">=2.0.5", source = "rhdhv-py"}
 rhdhv-widgets = {version =  ">=0.0.8", source = "rhdhv-py"}
-rhdhv_1d_shapes = ">=0.1.0,<0.2.0"
-rhdhv-jupyterlab-snippets = ">=0.4.11"
+rhdhv_1d_shapes = {version = ">=0.1.0,<0.2.0", source = "rhdhv-py"}
+rhdhv-jupyterlab-snippets = {version = ">=0.4.11", source= "rhdhv-py"}
 rhdhv-geo = {version = "^0.1.64", source = "rhdhv-py"}
 
 haskoning-widgets = {version = ">=1.0.1", source = "haskoning-py"}
-haskoning-1d-shapes = "0.3.0"
+haskoning-1d-shapes = {version = "0.3.0", source = "haskoning-py"}
 haskoning-geo = {version = "^1.0.1", source = "haskoning-py"}
 haskoning_plaxis_post_processing = {version = "^0.6.9", source = "haskoning-py"}
 
