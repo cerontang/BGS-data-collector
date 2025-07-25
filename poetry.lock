@@ -1371,13 +1371,13 @@ reference = "haskoning-py"
 
 [[package]]
 name = "haskoning-geo"
-version = "1.0.1"
+version = "1.0.2"
 description = "Utilities for Haskoning geotechnical engineering"
 optional = false
 python-versions = ">=3.10,<4.0"
 groups = ["main"]
 files = [
-    {file = "haskoning_geo-1.0.1-py3-none-any.whl", hash = "sha256:60ce0e8445be0af0a956bce2f20ed3585a749a86bb68292737627fdd37ed4730"},
+    {file = "haskoning_geo-1.0.2-py3-none-any.whl", hash = "sha256:ac379659ac76c74c150ed9ca9c30122f13d64c07cdc419e93e1ca0d6941e3f8e"},
 ]
 
 [package.dependencies]
@@ -5336,4 +5336,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "40143a649f346a97dd856dfb6ba9fbe28fd6dd4b13b4095c100a4667ef124b1a"
+content-hash = "8cdcbc1018d56a0697bcd1740a35d49dc83220a10c94691f475a70700d17d0d6"
