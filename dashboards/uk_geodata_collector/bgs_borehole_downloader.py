@@ -5,7 +5,6 @@ import time
 import requests
 import atexit
 from IPython.display import display, HTML
-import ipywidgets as widgets
 from ipyleaflet import Map, basemaps, basemap_to_tiles, DrawControl, LayerGroup, CircleMarker, Popup
 from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
 from pathlib import Path
@@ -305,7 +304,7 @@ def create_map_widget():
     global map_widget, draw_control, map_output, borehole_layer
 
     # Output widget to display the map
-    map_output = Output(layout=Layout(width='100%', height='500px'))
+    map_output = Output(layout=Layout(width='100%', height='500px', overflow='hidden'))
 
     with map_output:
         # Base map

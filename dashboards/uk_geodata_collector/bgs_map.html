@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>BGS Borehole Bounding Box Selector</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
+    <!-- Leaflet Control Geocoder CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-control-geocoder/dist/Control.Geocoder.css" />
+
+    <style>
+        body { margin: 0; padding: 0; }
+        #map { width: 100%; height: 100vh; }
+
+        .info-panel {
+            position: absolute;
+            top: 10px;
+            left: 50px;
+            z-index: 1000;
+            background-color: white;
+            padding: 10px;
+            border-radius: 5px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.3);
+            max-width: 300px;
+        }
+
+        .coords-panel {
+            position: absolute;
+            bottom: 50px;
+            left: 10px;
+            z-index: 1000;
+            background-color: white;
+            padding: 10px;
+            border-radius: 5px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.3);
+            display: none;
+        }
+
+        .confirm-btn {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            z-index: 1000;
+            padding: 8px 16px;
+            background-color: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+
+    <div class="info-panel">
+        <h3>BGS Borehole Bounding Box Selector</h3>
+        <ol>
+            <li>Navigate to your area of interest (zoom/pan)</li>
+            <li>Click the rectangle tool (top right) and draw a box</li>
+            <li>Click "Confirm Selection" when you're satisfied</li>
+        </ol>
+    </div>
+
+    <div id="coords-panel" class="coords-panel"></div>
+    <button id="confirm-btn" class="confirm-btn">Confirm Selection</button>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+    <!-- Leaflet Control Geocoder JS -->
+    <script src="https://unpkg.com/leaflet-control-geocoder/dist/Control.Geocoder.js"></script>
+
+    <script>
+        // Initialize the map
+        var map = L.map('map').setView([52.5, -1.5], 6);
+
+        // Add base layers
+        var osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(map);
+
+        var cartoDb = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+            maxZoom: 19,
+            attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, © <a href="https://carto.com/attribution">CARTO</a>'
+        });
+
+        // Add layer control
+        var baseLayers = {
+            "OpenStreetMap": osm,
+            "CartoDB Light": cartoDb
+        };
+
+        L.control.layers(baseLayers).addTo(map);
+
+        // Add scale control
+        L.control.scale().addTo(map);
+
+        // Add geocoder search control
+        var geocoder = L.Control.geocoder({
+            defaultMarkGeocode: false,
+            position: 'topright',
+            placeholder: 'Search for a location...',
+            errorMessage: 'Nothing found.'
+        }).on('markgeocode', function(e) {
+            var bbox = e.geocode.bbox;
+            var poly = L.polygon([
+                bbox.getSouthEast(),
+                bbox.getNorthEast(),
+                bbox.getNorthWest(),
+                bbox.getSouthWest()
+            ]);
+            map.fitBounds(poly.getBounds());
+
+            // Clear any existing rectangles after search
+            drawnItems.clearLayers();
+
+            // Hide the coordinates panel and confirm button
+            document.getElementById('coords-panel').style.display = 'none';
+            document.getElementById('confirm-btn').style.display = 'none';
+        }).addTo(map);
+
+        // Initialize the draw control
+        var drawnItems = new L.FeatureGroup();
+        map.addLayer(drawnItems);
+
+        var drawControl = new L.Control.Draw({
+            draw: {
+                polyline: false,
+                polygon: false,
+                circle: false,
+                marker: false,
+                circlemarker: false,
+                rectangle: true
+            },
+            edit: false
+        });
+        map.addControl(drawControl);
+
+        // Variables to store the selected bounding box
+        var selectedBbox = null;
+
+        // Handle the creation of a rectangle
+        map.on('draw:created', function(event) {
+            // Clear any existing rectangles
+            drawnItems.clearLayers();
+
+            var layer = event.layer;
+            drawnItems.addLayer(layer);
+
+            // Get the bounds of the rectangle
+            var bounds = layer.getBounds();
+            selectedBbox = {
+                minLon: bounds.getWest(),
+                minLat: bounds.getSouth(),
+                maxLon: bounds.getEast(),
+                maxLat: bounds.getNorth()
+            };
+
+            // Update the coordinates panel
+            var coordsPanel = document.getElementById('coords-panel');
+            coordsPanel.style.display = 'block';
+            coordsPanel.innerHTML = '<strong>Selected Area:</strong><br>' +
+                'Min Longitude: ' + selectedBbox.minLon.toFixed(6) + '<br>' +
+                'Min Latitude: ' + selectedBbox.minLat.toFixed(6) + '<br>' +
+                'Max Longitude: ' + selectedBbox.maxLon.toFixed(6) + '<br>' +
+                'Max Latitude: ' + selectedBbox.maxLat.toFixed(6);
+
+            // Show the confirm button
+            document.getElementById('confirm-btn').style.display = 'block';
+        });
+
+        // Handle the confirm button click
+        document.getElementById('confirm-btn').addEventListener('click', function() {
+            if (selectedBbox) {
+                // Send the bounding box to the server
+                fetch('http://localhost:8000/submit_bbox', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(selectedBbox)
+                })
+                .then(function(response) {
+                    return response.text();
+                })
+                .then(function(text) {
+                    alert('Coordinates sent successfully! You can close this window and return to the notebook. If the notebook doesn\'t update automatically, click the View Data button.');
+                    // Add a small delay to ensure the data is saved before closing
+                    setTimeout(function() { 
+                        window.close();
+                    }, 500);
+                })
+                .catch(function(error) {
+                    alert('Error sending coordinates: ' + error);
+                });
+            } else {
+                alert('Please draw a rectangle on the map first!');
+            }
+        });
+
+        // Create a layer group for the boreholes
+    var boreholeLayer = L.layerGroup().addTo(map);
+
+    // Simple caching mechanism
+    var boreholeCache = {};
+    var lastBounds = null;
+    var lastZoom = 0;
+    var currentRequest = null;
+
+    // Function to check if bounds are similar
+    function boundsAreSimilar(bounds1, bounds2) {
+        if (!bounds1 || !bounds2) return false;
+
+        // Quick comparison of bounds centers
+        var center1 = bounds1.getCenter();
+        var center2 = bounds2.getCenter();
+
+        // If centers are close and zoom level is the same, consider bounds similar
+        var distance = center1.distanceTo(center2);
+        return distance < 500; // 500 meters threshold
+    }
+
+    // Function to fetch and display boreholes with optimizations
+    function updateBoreholes() {
+    // Only show boreholes if zoomed in enough
+    var currentZoom = map.getZoom();
+    if (currentZoom < 8) { 
+        boreholeLayer.clearLayers();
+        return;
+    }
+
+    // Get current map bounds
+    var bounds = map.getBounds();
+
+    // Skip update if bounds haven't changed significantly and zoom is the same
+    if (currentZoom === lastZoom && boundsAreSimilar(bounds, lastBounds)) {
+        return;
+    }
+
+    // Save current state
+    lastZoom = currentZoom;
+    lastBounds = bounds;
+
+    // Create bbox with slight buffer to avoid edge effects
+    var sw = bounds.getSouthWest();
+    var ne = bounds.getNorthEast();
+    var buffer = (ne.lat - sw.lat) * 0.05; // 5% buffer
+
+    var bbox = [
+        sw.lng - buffer, sw.lat - buffer,
+        ne.lng + buffer, ne.lat + buffer
+    ].join(',');
+
+    // Create cache key from bbox
+    var cacheKey = bbox + '_' + currentZoom;
+
+    // Check if we have cached data
+    if (boreholeCache[cacheKey]) {
+        renderBoreholes(boreholeCache[cacheKey]);
+        return;
+    }
+
+    // Cancel any previous request
+    if (currentRequest && currentRequest.abort) {
+        currentRequest.abort();
+    }
+
+    // Adjust limit based on zoom level for better coverage
+    var limit = 1000;
+    if (currentZoom >= 12) limit = 2000;
+    if (currentZoom >= 15) limit = 5000;
+
+    // Prepare fetch request
+    var controller = new AbortController();
+    var signal = controller.signal;
+    currentRequest = controller;
+
+    // Limit request to a reasonable number to avoid performance issues
+    var url = 'https://ogcapi.bgs.ac.uk/collections/onshoreboreholeindex/items?bbox=' + 
+              bbox + '&limit=' + limit + '&f=json';
+
+    fetch(url, {signal: signal})
+        .then(response => {
+            if (!response.ok) throw new Error('Network response was not ok');
+            return response.json();
+        })
+        .then(data => {
+            // Cache the result
+            boreholeCache[cacheKey] = data;
+
+            // Render the boreholes
+            renderBoreholes(data);
+            currentRequest = null;
+
+            // Limit cache size
+            var cacheKeys = Object.keys(boreholeCache);
+            if (cacheKeys.length > 5) {
+                delete boreholeCache[cacheKeys[0]];
+            }
+        })
+        .catch(error => {
+            if (error.name !== 'AbortError') {
+                console.error('Error fetching boreholes:', error);
+            }
+            currentRequest = null;
+        });
+}
+
+    // Separate rendering function to improve performance
+    function renderBoreholes(data) {
+    // Clear existing markers
+    boreholeLayer.clearLayers();
+
+    // Skip if no data
+    if (!data || !data.features || data.features.length === 0) {
+        return;
+    }
+
+    // Get viewport bounds for filtering
+    var bounds = map.getBounds();
+
+    // Add new markers
+    data.features.forEach(feature => {
+        if (!feature.geometry || !feature.geometry.coordinates) return;
+
+        var coords = feature.geometry.coordinates;
+
+        // Quick check if point is in viewport
+        var lat = coords[1], lng = coords[0];
+        if (lat < bounds.getSouth() || lat > bounds.getNorth() || 
+            lng < bounds.getWest() || lng > bounds.getEast()) {
+            return; // Skip points outside viewport
+        }
+
+        var marker = L.circleMarker([lat, lng], {
+            radius: 3,
+            fillColor: '#1f78b4',
+            color: '#000',
+            weight: 1,
+            opacity: 1,
+            fillOpacity: 0.8
+        });
+
+        // Add interactive elements if zoomed in enough
+        if (map.getZoom() >= 13 && feature.properties) {
+            var props = feature.properties;
+            marker.bindPopup(`
+                <strong>Reference:</strong> ${props.reference || 'N/A'}<br>
+                <strong>Name:</strong> ${props.name || 'N/A'}
+            `);
+        }
+
+        marker.addTo(boreholeLayer);
+    });
+}
+
+    // Better debounce function
+    function debounce(func, wait) {
+    var timeout;
+    return function() {
+        var context = this, args = arguments;
+        clearTimeout(timeout);
+        timeout = setTimeout(function() {
+            timeout = null;
+            func.apply(context, args);
+        }, wait);
+    };
+}
+
+    // Use debounced handler for updates
+    var debouncedUpdate = debounce(updateBoreholes, 250);
+    map.on('moveend', debouncedUpdate);
+    map.on('zoomend', debouncedUpdate);
+
+    // Initial call to update boreholes after map loads
+    map.on('load', function() {
+        setTimeout(updateBoreholes, 500);
+    });
+
+    // Fallback if 'load' event doesn't fire
+    setTimeout(updateBoreholes, 1000);
+    </script>
+</body>
+</html>
