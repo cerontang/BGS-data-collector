@@ -55,6 +55,7 @@ haskoning-widgets = {version = ">=1.0.1", source = "haskoning-py"}
 haskoning-1d-shapes = {version = "0.3.0", source = "haskoning-py"}
 haskoning-geo = {version = "^1.0.2", source = "haskoning-py"}
 haskoning_plaxis_post_processing = {version = "^0.6.9", source = "haskoning-py"}
+haskoning-report = {version = "^3.0.2", source = "haskoning-py"}
 
 distinctipy = ">=1.3.4,<2.0.0"
 ipydatagrid = ">=1.3.2,<2.0.0"
@@ -65,3 +66,4 @@ numpy = ">=1.24.2"
 pandas = ">=2.2.3,<3.0.0"
 
 aenum = "^3.1.16"
+

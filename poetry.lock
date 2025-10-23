@@ -1420,6 +1420,27 @@ url = "https://pkgs.dev.azure.com/corporateroot/_packaging/haskoning-py/pypi/sim
 reference = "haskoning-py"
 
 [[package]]
+name = "haskoning-report"
+version = "3.0.2"
+description = "Reporting tool for Python scripts"
+optional = false
+python-versions = ">=3.9"
+groups = ["main"]
+files = [
+    {file = "haskoning_report-3.0.2-py3-none-any.whl", hash = "sha256:c79a7eba2ecb53903a20f6928c2e70e2636ffe00e6c9cb944cdd963c944e52a8"},
+]
+
+[package.dependencies]
+fpdf2 = "2.8.1"
+pymupdf = "*"
+pypdf = ">=5.6.0"
+
+[package.source]
+type = "legacy"
+url = "https://pkgs.dev.azure.com/corporateroot/_packaging/haskoning-py/pypi/simple"
+reference = "haskoning-py"
+
+[[package]]
 name = "haskoning-speckle"
 version = "0.2.1"
 description = "Speckle interaction for Haskoning"
@@ -3631,6 +3652,26 @@ files = [
 diagrams = ["jinja2", "railroad-diagrams"]
 
 [[package]]
+name = "pypdf"
+version = "6.1.2"
+description = "A pure-python PDF library capable of splitting, merging, cropping, and transforming PDF files"
+optional = false
+python-versions = ">=3.9"
+groups = ["main"]
+files = [
+    {file = "pypdf-6.1.2-py3-none-any.whl", hash = "sha256:207e465ee4ad078ad7c7384ea8c46bdbe9081f0081427f00d816a5ca6ccb2b1e"},
+    {file = "pypdf-6.1.2.tar.gz", hash = "sha256:ba49efa39c9c5d14cb84efc4b7be75fca92d7ed1d1d74546db95c2dad99ed5d3"},
+]
+
+[package.extras]
+crypto = ["cryptography"]
+cryptodome = ["PyCryptodome"]
+dev = ["black", "flit", "pip-tools", "pre-commit", "pytest-cov", "pytest-socket", "pytest-timeout", "pytest-xdist", "wheel"]
+docs = ["myst_parser", "sphinx", "sphinx_rtd_theme"]
+full = ["Pillow (>=8.0.0)", "cryptography"]
+image = ["Pillow (>=8.0.0)"]
+
+[[package]]
 name = "pyproj"
 version = "3.7.1"
 description = "Python interface to PROJ (cartographic projections and coordinate transformations library)"
@@ -5336,4 +5377,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "8cdcbc1018d56a0697bcd1740a35d49dc83220a10c94691f475a70700d17d0d6"
+content-hash = "8e0c0b4b2144e459e9dd1cb421528eb8e9cab1b3966ecb85137f0e1acd5afdcd"
