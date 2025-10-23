@@ -33,7 +33,7 @@ class DashboardHeader:
         self.reset_calc_button = Button(description="Reset", layout=description_layout_short, style=rhdhv_blue_white)
 
         # Load image
-        with open(os.path.join("RHDHV.png"), "rb") as image_filepath:
+        with open(os.path.join("haskoning.png"), "rb") as image_filepath:
             image = image_filepath.read()
         self.logo = Image(value=image, format="png", width=300, height=75)
 
