@@ -1,10 +1,14 @@
 import os
 import json
+import io
+import base64
+import zipfile
+import tempfile
 import pandas as pd
 import time
 import requests
 import atexit
-from IPython.display import display, HTML
+from IPython.display import display, HTML, FileLink
 from ipyleaflet import Map, basemaps, basemap_to_tiles, DrawControl, LayerGroup, CircleMarker, Popup
 from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
 from pathlib import Path
@@ -660,6 +664,87 @@ def download_pdf(url, output_path=None):
         return False, f"Failed to download PDF: {e}", None
     except Exception as e:
         return False, f"An error occurred: {e}", None
+
+
+def _html_download_button(bytes_data: bytes, filename: str, mime: str, button_text: str) -> HTMLWidget:
+    """Return an HTML widget with a download button driven by a base64 data URL."""
+    b64 = base64.b64encode(bytes_data).decode()
+    html = f"""
+    <a download="{filename}" href="data:{mime};base64,{b64}">
+      <button class="p-Widget jupyter-widgets jupyter-button widget-button mod-warning">{button_text}</button>
+    </a>
+    """
+    return HTMLWidget(html)
+
+
+def dataframe_download_button(df: pd.DataFrame, filename: str = "borehole_data.csv", button_text: str = "Download CSV") -> HTMLWidget:
+    """Create an HTML download button for a DataFrame as CSV in memory."""
+    buf = io.BytesIO()
+    df.to_csv(buf, index=False)
+    buf.seek(0)
+    return _html_download_button(buf.read(), filename, "text/csv", button_text)
+
+
+def build_zip_in_memory(named_blobs: list[tuple[str, bytes]]) -> bytes:
+    """Create an in-memory ZIP archive from (filename, bytes) pairs."""
+    mem = io.BytesIO()
+    with zipfile.ZipFile(mem, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in named_blobs:
+            safe = str(name).replace("/", "_").replace("\\", "_").replace(":", "_")
+            zf.writestr(safe, data)
+    mem.seek(0)
+    return mem.read()
+
+
+def maybe_dataurl_or_filelink(zip_bytes: bytes, filename: str, size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) - data URL for small files else FileLink."""
+    mb = len(zip_bytes) / (1024 * 1024)
+    if mb <= size_threshold_mb:
+        return _html_download_button(zip_bytes, filename, "application/zip", f"Download {filename}"), True
+
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_path = tmp_dir / filename
+    with open(tmp_path, "wb") as fh:
+        fh.write(zip_bytes)
+
+    link_html = FileLink(tmp_path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>ZIP is large (~{mb:.1f} MB). Saved to {tmp_path}. Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(tmp_path)
+    return widget, False
+
+
+def collect_available_pdfs_to_memory(status_callback=None, limit=None):
+    """Fetch available PDFs into memory, returning ([(filename, bytes)], failed_count)."""
+    df = get_current_data()
+    if df is None or len(df) == 0:
+        return [], 0
+
+    pdf_df = df[df['pdf_available'] == "Available"]
+    if limit is not None:
+        pdf_df = pdf_df.head(limit)
+
+    named_blobs = []
+    failed = 0
+    total = len(pdf_df)
+
+    for _, row in pdf_df.iterrows():
+        ref = str(row.get('reference', 'borehole'))
+        url = row.get('scan_url')
+        if status_callback:
+            status_callback(f"Fetching {ref} ({len(named_blobs) + 1}/{total})")
+
+        ok, _, data = download_pdf(url)
+        if ok and data:
+            filename = f"{ref}.pdf"
+            named_blobs.append((filename, data))
+        else:
+            failed += 1
+
+        time.sleep(0.1)
+
+    return named_blobs, failed
 
 
 def save_dataframe_to_csv(df, filepath):
