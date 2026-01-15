@@ -14,6 +14,17 @@ from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
 from pathlib import Path
 import threading
 
+# Import geology map downloader (pure Python implementation)
+from .bgs_geologymap_downloader import (
+    export_geology_maps_for_bbox,
+    create_geology_maps_zip,
+    get_geology_maps_for_bbox,
+    collect_geology_maps_to_memory,
+    compute_bbox_centroid,
+    SERIES_LABELS as GEOLOGY_SERIES_LABELS_NEW,
+    SERIES_CODES as GEOLOGY_SERIES_NEW
+)
+
 # Global variables
 selected_bbox = None
 current_df = None
@@ -27,6 +38,15 @@ last_bounds = None
 last_zoom = 0
 borehole_cache = {}
 update_timer = None
+
+GEOLOGY_SERIES = ["E50k", "S50k", "Old1inch", "25k", "10k"]
+GEOLOGY_SERIES_LABELS = {
+    "E50k": "England & Wales 1:50k",
+    "S50k": "Scotland 1:50k",
+    "Old1inch": "Old Series 1 inch",
+    "25k": "1:25k Classical areas",
+    "10k": "National Grid 1:10k"
+}
 
 
 def get_downloads_path():
@@ -713,6 +733,240 @@ def maybe_dataurl_or_filelink(zip_bytes: bytes, filename: str, size_threshold_mb
     )
     widget.temp_path = str(tmp_path)
     return widget, False
+
+
+def file_download_widget(file_path: str, button_text: str, mime: str = "application/pdf", size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) for a single file download."""
+    path = Path(file_path)
+    if not path.exists():
+        widget = HTMLWidget(f"<div>File not found: {path}</div>")
+        return widget, False
+
+    size_mb = path.stat().st_size / (1024 * 1024)
+    if size_mb <= size_threshold_mb:
+        return _html_download_button(path.read_bytes(), path.name, mime, button_text), True
+
+    link_html = FileLink(path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>File is large (~{size_mb:.1f} MB). Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(path)
+    return widget, False
+
+
+def zip_download_widget_from_files(file_paths, zip_name: str, size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) for a ZIP of file paths."""
+    total_size = 0
+    existing_paths = []
+    for path in file_paths:
+        if os.path.exists(path):
+            existing_paths.append(path)
+            total_size += os.path.getsize(path)
+
+    if not existing_paths:
+        widget = HTMLWidget("<div>No files available to zip.</div>")
+        return widget, False
+
+    total_mb = total_size / (1024 * 1024)
+    if total_mb <= size_threshold_mb:
+        named_blobs = [(Path(p).name, Path(p).read_bytes()) for p in existing_paths]
+        zip_bytes = build_zip_in_memory(named_blobs)
+        return maybe_dataurl_or_filelink(zip_bytes, zip_name, size_threshold_mb=size_threshold_mb)
+
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_path = tmp_dir / zip_name
+    with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in existing_paths:
+            safe = Path(path).name.replace("/", "_").replace("\\", "_").replace(":", "_")
+            zf.write(path, arcname=safe)
+
+    link_html = FileLink(tmp_path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>ZIP is large (~{total_mb:.1f} MB). Saved to {tmp_path}. Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(tmp_path)
+    return widget, False
+
+
+def export_geology_maps(
+    bbox=None,
+    status_callback=None,
+    series=None,
+    include_all_editions=False,
+    max_width=4000,
+    max_maps=None,
+    delay_ms=750,
+    out_dir=None
+):
+    """
+    Export geology map PDFs for the centroid of a bbox.
+
+    This uses the pure Python implementation to query the BGS Maps Portal API,
+    download high-resolution map images, and convert them to PDF.
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        status_callback: Optional callback for progress updates
+        series: List of series codes to search (default: all)
+        include_all_editions: Include all editions, not just latest
+        max_width: Maximum image width in pixels (default: 4000)
+        max_maps: Maximum number of maps to download
+        delay_ms: Delay between downloads in milliseconds
+        out_dir: Output directory
+
+    Returns:
+        Tuple of (DataFrame, pdf_paths, error_message)
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return None, [], "No bounding box selected. Please draw a rectangle and confirm."
+
+    # Use default series if not specified
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    # Set output directory
+    if out_dir is None:
+        out_dir = Path.cwd() / "exports" / "bgs_geology"
+    out_dir = Path(out_dir)
+
+    # Use the Python implementation
+    summary, pdf_paths, error = export_geology_maps_for_bbox(
+        bbox=bbox,
+        series_codes=series,
+        latest_only=not include_all_editions,
+        max_width=max_width,
+        max_maps=max_maps,
+        output_dir=out_dir,
+        delay_ms=delay_ms,
+        status_callback=status_callback
+    )
+
+    if error:
+        return None, [], error
+
+    if not summary:
+        return pd.DataFrame(), [], "No geology maps matched this location."
+
+    # Convert summary to DataFrame
+    df = pd.DataFrame(summary)
+
+    # Add series labels if needed
+    if not df.empty and "seriesCode" in df.columns:
+        if "seriesTitle" not in df.columns:
+            df["seriesTitle"] = df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+        else:
+            df["seriesTitle"] = df["seriesTitle"].fillna("")
+            df["seriesTitle"] = df["seriesTitle"].mask(
+                df["seriesTitle"] == "",
+                df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+            )
+
+    return df, pdf_paths, None
+
+
+def create_geology_zip(pdf_paths, zip_name=None):
+    """
+    Create a ZIP archive of geology map PDFs.
+
+    Args:
+        pdf_paths: List of PDF file paths
+        zip_name: Optional name for the ZIP file
+
+    Returns:
+        Tuple of (zip_bytes, zip_filename)
+    """
+    return create_geology_maps_zip(pdf_paths, zip_name)
+
+
+def collect_geology_pdfs_to_memory(
+    bbox=None,
+    series=None,
+    include_all_editions=False,
+    max_width=4000,
+    max_maps=None,
+    delay_ms=750,
+    status_callback=None,
+    debug=False
+):
+    """
+    Collect geology map PDFs into memory for browser download.
+
+    This follows the same pattern as borehole PDF collection - PDFs are
+    fetched into memory as (filename, bytes) tuples.
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        series: List of series codes to search
+        include_all_editions: Include all editions, not just latest
+        max_width: Maximum image width in pixels
+        max_maps: Maximum number of maps to download
+        delay_ms: Delay between downloads in milliseconds
+        status_callback: Optional callback for progress updates
+        debug: If True, print detailed debug information about coordinate conversion and map matching
+
+    Returns:
+        Tuple of (named_blobs, summary_df, failed_count, error_message)
+        - named_blobs: List of (filename, pdf_bytes) tuples
+        - summary_df: DataFrame with map info
+        - failed_count: Number of failed downloads
+        - error_message: Error string or None
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return [], None, 0, "No bounding box selected. Please draw a rectangle and confirm."
+
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    named_blobs, summary, failed, error = collect_geology_maps_to_memory(
+        bbox=bbox,
+        series_codes=series,
+        latest_only=not include_all_editions,
+        max_width=max_width,
+        max_maps=max_maps,
+        delay_ms=delay_ms,
+        status_callback=status_callback,
+        debug=debug
+    )
+
+    if error:
+        return [], None, 0, error
+
+    # Convert summary to DataFrame
+    summary_df = pd.DataFrame(summary) if summary else pd.DataFrame()
+
+    # Add series labels if needed
+    if not summary_df.empty and "seriesCode" in summary_df.columns:
+        if "seriesTitle" not in summary_df.columns:
+            summary_df["seriesTitle"] = summary_df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+
+    return named_blobs, summary_df, failed, None
+
+
+def preview_geology_maps(bbox=None, series=None, status_callback=None):
+    """
+    Preview available geology maps for a bounding box (without downloading).
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        series: List of series codes to search
+        status_callback: Optional callback for progress updates
+
+    Returns:
+        Tuple of (map_list, error_message)
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return None, "No bounding box selected. Please draw a rectangle and confirm."
+
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    return get_geology_maps_for_bbox(bbox, series, status_callback)
 
 
 def collect_available_pdfs_to_memory(status_callback=None, limit=None):
