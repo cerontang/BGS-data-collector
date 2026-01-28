@@ -9,10 +9,25 @@ import time
 import requests
 import atexit
 from IPython.display import display, HTML, FileLink
-from ipyleaflet import Map, basemaps, basemap_to_tiles, DrawControl, LayerGroup, CircleMarker, Popup
+from ipyleaflet import (
+    Map,
+    WMSLayer,
+    basemaps,
+    basemap_to_tiles,
+    projections,
+    DrawControl,
+    LayerGroup,
+    CircleMarker,
+    Popup,
+    ScaleControl,
+    FullScreenControl,
+    LayersControl
+)
 from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
 from pathlib import Path
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from tornado.ioloop import IOLoop
 
 # Import geology map downloader (pure Python implementation)
 from .bgs_geologymap_downloader import (
@@ -38,6 +53,18 @@ last_bounds = None
 last_zoom = 0
 borehole_cache = {}
 update_timer = None
+DEBUG = False
+_ioloop = None
+_view_dirty = False
+_last_view_change_ts = 0.0
+_idle_poll_handle = None
+_fetch_inflight = False
+_pending_fetch = False
+_request_seq = 0
+_last_requested_seq = 0
+_last_applied_seq = 0
+_markers_by_ref = {}
+_fetch_executor = None
 
 GEOLOGY_SERIES = ["E50k", "S50k", "Old1inch", "25k", "10k"]
 GEOLOGY_SERIES_LABELS = {
@@ -120,11 +147,9 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
     try:
         # Don't show boreholes if zoomed out too far
         if zoom_level < 8:
+            last_bounds = bounds_data
+            last_zoom = zoom_level
             return []
-
-        # Check if we can use cached data or skip update
-        if (zoom_level == last_zoom and bounds_are_similar(bounds_data, last_bounds)):
-            return None  # No update needed
 
         # bounds_data should be in format [[south, west], [north, east]]
         if not bounds_data or len(bounds_data) != 2 or len(bounds_data[0]) != 2:
@@ -137,8 +162,23 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
         if not (-90 <= south <= 90 and -90 <= north <= 90 and -180 <= west <= 180 and -180 <= east <= 180):
             return []
 
-        # Create cache key
-        cache_key = f"{south:.3f},{west:.3f},{north:.3f},{east:.3f}_{zoom_level}"
+        # Create cache key with quantized bounds for better reuse at each zoom
+        if zoom_level >= 15:
+            step = 0.005
+        elif zoom_level >= 12:
+            step = 0.01
+        elif zoom_level >= 10:
+            step = 0.02
+        else:
+            step = 0.05
+
+        def quantize(value, step_size):
+            return round(value / step_size) * step_size
+
+        cache_key = (
+            f"{quantize(south, step):.3f},{quantize(west, step):.3f},"
+            f"{quantize(north, step):.3f},{quantize(east, step):.3f}_{zoom_level}"
+        )
 
         # Check cache first
         if cache_key in borehole_cache:
@@ -159,10 +199,10 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
 
         # Adjust limit based on zoom level
         limit = 500
-        if zoom_level >= 12:
-            limit = 1000
-        elif zoom_level >= 15:
+        if zoom_level >= 15:
             limit = 1500
+        elif zoom_level >= 12:
+            limit = 1000
 
         base_url = "https://ogcapi.bgs.ac.uk"
         endpoint = "/collections/onshoreboreholeindex/items"
@@ -236,6 +276,221 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
         return []
 
 
+def _debug(message):
+    if not DEBUG:
+        return
+    try:
+        if map_output is not None:
+            with map_output:
+                print(message)
+        else:
+            print(message)
+    except Exception:
+        print(message)
+
+
+def _clear_boreholes():
+    global _markers_by_ref
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    with map_widget.hold_sync(), borehole_layer.hold_sync():
+        borehole_layer.clear_layers()
+        _markers_by_ref.clear()
+
+
+def _mark_view_dirty(change=None):
+    global _view_dirty, _last_view_change_ts
+    _view_dirty = True
+    _last_view_change_ts = time.monotonic()
+
+
+def _idle_poll_tick():
+    global _idle_poll_handle
+
+    if _ioloop is None:
+        return
+
+    now = time.monotonic()
+    if _view_dirty and (now - _last_view_change_ts) > 0.30:
+        _maybe_schedule_fetch("idle")
+
+    _idle_poll_handle = _ioloop.call_later(0.25, _idle_poll_tick)
+
+
+def _maybe_schedule_fetch(reason: str, force: bool = False):
+    global _view_dirty, _fetch_inflight, _pending_fetch
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    if not force and not _view_dirty:
+        return
+
+    zoom = map_widget.zoom
+    if zoom < 8:
+        _view_dirty = False
+        _pending_fetch = False
+        _clear_boreholes()
+        return
+
+    if _fetch_inflight:
+        _pending_fetch = True
+        return
+
+    _view_dirty = False
+    _start_fetch_for_current_view(reason)
+
+
+def _start_fetch_for_current_view(reason: str):
+    global _ioloop, _fetch_executor, _fetch_inflight, _pending_fetch
+    global _request_seq, _last_requested_seq
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    if _ioloop is None:
+        _ioloop = IOLoop.current()
+
+    if _fetch_executor is None:
+        _fetch_executor = ThreadPoolExecutor(max_workers=1)
+
+    bounds = map_widget.bounds
+    zoom = map_widget.zoom
+
+    if zoom < 8:
+        _clear_boreholes()
+        return
+
+    _request_seq += 1
+    seq = _request_seq
+    _last_requested_seq = seq
+    _fetch_inflight = True
+    _pending_fetch = False
+
+    _debug(f"[boreholes] fetch start seq={seq} zoom={zoom} reason={reason}")
+
+    def worker():
+        boreholes = fetch_boreholes_for_current_view(bounds, zoom)
+        if _ioloop is None:
+            return
+        _ioloop.add_callback(lambda: _apply_fetch_result(seq, boreholes, zoom, bounds))
+
+    _fetch_executor.submit(worker)
+
+
+def _apply_fetch_result(seq: int, boreholes, zoom_level: int, bounds):
+    global _fetch_inflight, _pending_fetch, _last_applied_seq, _last_requested_seq
+    global _markers_by_ref, borehole_layer, map_widget
+
+    if seq < _last_applied_seq or seq != _last_requested_seq:
+        _fetch_inflight = False
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if map_widget is None or borehole_layer is None:
+        _fetch_inflight = False
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if boreholes is None:
+        boreholes = []
+
+    current_zoom = map_widget.zoom
+    if current_zoom < 8 or not boreholes:
+        _clear_boreholes()
+        _last_applied_seq = seq
+        _fetch_inflight = False
+        _debug(f"[boreholes] apply seq={seq} zoom={current_zoom} count=0 pending={_pending_fetch}")
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if len(boreholes) > 1500:
+        boreholes = boreholes[:1500]
+
+    new_refs = set()
+    for borehole in boreholes:
+        ref = str(borehole.get("reference", "Unknown"))
+        new_refs.add(ref)
+
+    with map_widget.hold_sync(), borehole_layer.hold_sync():
+        # Remove markers no longer needed
+        for ref in list(_markers_by_ref.keys()):
+            if ref not in new_refs:
+                try:
+                    borehole_layer.remove_layer(_markers_by_ref[ref])
+                except Exception:
+                    pass
+                _markers_by_ref.pop(ref, None)
+
+        # Add or update markers for each borehole
+        for borehole in boreholes:
+            ref = str(borehole.get("reference", "Unknown"))
+            lat, lng = borehole.get("lat"), borehole.get("lng")
+            if lat is None or lng is None:
+                continue
+
+            pdf_available = borehole.get("pdf_available", "Not Available")
+            fill_color = "#1f78b4" if pdf_available == "Available" else "#cccccc"
+
+            marker = _markers_by_ref.get(ref)
+            if marker is None:
+                marker = CircleMarker(
+                    location=(lat, lng),
+                    radius=3,
+                    color="#000",
+                    weight=1,
+                    fill_color=fill_color,
+                    fill_opacity=0.8,
+                    opacity=1
+                )
+                _markers_by_ref[ref] = marker
+                borehole_layer.add_layer(marker)
+            else:
+                marker.location = (lat, lng)
+                marker.fill_color = fill_color
+
+            if current_zoom >= 12:
+                popup_content = f"""
+                <div style="width: 200px;">
+                    <strong>Reference:</strong> {ref}<br>
+                    <strong>Name:</strong> {borehole.get('name', 'Unknown')}<br>
+                    <strong>PDF:</strong> {pdf_available}
+                </div>
+                """
+                if getattr(marker, "popup", None) is None:
+                    marker.popup = Popup(
+                        location=(lat, lng),
+                        child=HTMLWidget(popup_content),
+                        close_button=True,
+                        auto_close=True,
+                        close_on_escape_key=True
+                    )
+                else:
+                    try:
+                        marker.popup.child.value = popup_content
+                        marker.popup.location = (lat, lng)
+                    except Exception:
+                        pass
+            else:
+                if getattr(marker, "popup", None) is not None:
+                    marker.popup = None
+
+    _last_applied_seq = seq
+    _fetch_inflight = False
+    _debug(f"[boreholes] apply seq={seq} zoom={current_zoom} count={len(boreholes)} pending={_pending_fetch}")
+    if _pending_fetch:
+        _pending_fetch = False
+        _maybe_schedule_fetch("pending", force=True)
+
+
 def update_boreholes_on_map():
     """Update boreholes displayed on the map based on current view"""
     global map_widget, borehole_layer
@@ -243,89 +498,20 @@ def update_boreholes_on_map():
     if map_widget is None or borehole_layer is None:
         return
 
-    try:
-        # Get current map bounds and zoom
-        bounds = map_widget.bounds
-        zoom = map_widget.zoom
-
-        # Fetch boreholes for current view
-        boreholes = fetch_boreholes_for_current_view(bounds, zoom)
-
-        if boreholes is None:
-            return  # No update needed
-
-        if not boreholes:
-            # Clear markers if no boreholes or zoomed out too far
-            borehole_layer.clear_layers()
-            return
-
-        # Clear existing markers
-        borehole_layer.clear_layers()
-
-        # Add markers for each borehole
-        for borehole in boreholes:
-            try:
-                lat, lng = borehole['lat'], borehole['lng']
-
-                # Create a marker with color based on PDF availability
-                color = "#1f78b4" if borehole['pdf_available'] == 'Available' else "#cccccc"
-
-                marker = CircleMarker(
-                    location=(lat, lng),
-                    radius=3,
-                    color="#000",
-                    weight=1,
-                    fill_color=color,
-                    fill_opacity=0.8,
-                    opacity=1
-                )
-
-                # Add popup with borehole information (only if zoomed in enough)
-                if zoom >= 12:
-                    popup_content = f"""
-                    <div style="width: 200px;">
-                        <strong>Reference:</strong> {borehole['reference']}<br>
-                        <strong>Name:</strong> {borehole['name']}<br>
-                        <strong>PDF:</strong> {borehole['pdf_available']}
-                    </div>
-                    """
-
-                    popup = Popup(
-                        location=(lat, lng),
-                        child=HTMLWidget(popup_content),
-                        close_button=True,
-                        auto_close=True,
-                        close_on_escape_key=True
-                    )
-
-                    marker.popup = popup
-
-                borehole_layer.add_layer(marker)
-
-            except Exception as e:
-                continue  # Skip problematic markers
-
-    except Exception as e:
-        pass  # Reduced error logging
+    _mark_view_dirty()
+    _maybe_schedule_fetch("manual", force=True)
 
 
 def debounced_update():
-    """Debounced update function"""
-    global update_timer
-
-    # Cancel existing timer
-    if update_timer:
-        update_timer.cancel()
-
-    # Set new timer
-    update_timer = threading.Timer(0.8, update_boreholes_on_map)
-    update_timer.daemon = True
-    update_timer.start()
+    """Debounced update function (idle-based scheduling)"""
+    _mark_view_dirty()
 
 
 def create_map_widget():
     """Create an interactive map widget for the notebook"""
     global map_widget, draw_control, map_output, borehole_layer
+    global _ioloop, _markers_by_ref, _idle_poll_handle, _view_dirty, _last_view_change_ts
+    global _fetch_inflight, _pending_fetch, _request_seq, _last_requested_seq, _last_applied_seq
 
     # Output widget to display the map
     map_output = Output(layout=Layout(width='100%', height='500px', overflow='hidden'))
@@ -333,12 +519,31 @@ def create_map_widget():
     with map_output:
         # Base map
         map_widget = Map(
-            center=(52.5, -1.5),
+            center=(54.5, -3.5),
             zoom=6,
             scroll_wheel_zoom=True,
-            basemap=basemap_to_tiles(basemaps.OpenStreetMap.Mapnik),
+            crs=projections.EPSG4326,
+            basemap=basemap_to_tiles(basemaps.NASAGIBS.ModisTerraTrueColorCR),
             layout=Layout(width='100%', height='500px')
         )
+
+        # Stop any previous idle polling from earlier vector-based sessions
+        if _idle_poll_handle is not None and _ioloop is not None:
+            try:
+                _ioloop.remove_timeout(_idle_poll_handle)
+            except Exception:
+                pass
+            _idle_poll_handle = None
+
+        _ioloop = None
+        _markers_by_ref = {}
+        _view_dirty = False
+        _last_view_change_ts = 0.0
+        _fetch_inflight = False
+        _pending_fetch = False
+        _request_seq = 0
+        _last_requested_seq = 0
+        _last_applied_seq = 0
 
         # Initialize the draw control for rectangles
         draw_control = DrawControl(
@@ -351,27 +556,40 @@ def create_map_widget():
             edit=True
         )
 
-        # Create a layer group for boreholes
-        borehole_layer = LayerGroup()
+        # Base map via WMS to avoid cloudy satellite imagery in EPSG:4326
+        osm_wms_url = "https://ows.terrestris.de/osm/service?"
+        base_layer = WMSLayer(
+            url=osm_wms_url,
+            layers="OSM-WMS",
+            format="image/png",
+            transparent=False,
+            attribution="© OpenStreetMap contributors",
+            name="OpenStreetMap (WMS)"
+        )
+        map_widget.add_layer(base_layer)
+
+        # --- Use BGS WMS Layer for smooth rendering ---
+        # Use the dedicated GeoIndex onshore boreholes service to mirror the portal view
+        bgs_wms_url = (
+            "https://map.bgs.ac.uk/arcgis/services/GeoIndex_Onshore/boreholes/MapServer/WmsServer"
+        )
+
+        borehole_layer = WMSLayer(
+            url=bgs_wms_url,
+            layers="Borehole.records",
+            format="image/png",
+            transparent=True,
+            attribution="British Geological Survey",
+            name="BGS Boreholes (Zoom in to view)"
+        )
+
         map_widget.add_layer(borehole_layer)
+        # ------------------------------------------------
+
         map_widget.add_control(draw_control)
-
-        # Set up event handlers for map interaction with reduced frequency
-        def handle_interaction(change):
-            debounced_update()
-
-        # Connect the event handlers
-        map_widget.observe(handle_interaction, names='bounds')
-        map_widget.observe(handle_interaction, names='zoom')
-
-        # Initial load of boreholes after map is ready
-        def initial_load():
-            time.sleep(1.5)
-            update_boreholes_on_map()
-
-        thread = threading.Thread(target=initial_load)
-        thread.daemon = True
-        thread.start()
+        map_widget.add_control(ScaleControl(position='bottomleft'))
+        map_widget.add_control(FullScreenControl())
+        map_widget.add_control(LayersControl(position='topright'))
 
         display(map_widget)
 
@@ -496,8 +714,8 @@ def launch_map():
         # Put all components together
         map_container = VBox([
             HTMLWidget("<h3>Navigate the map to see borehole locations, then draw a rectangle to select your area</h3>"),
-            HTMLWidget("<p><strong>Blue dots:</strong> Boreholes with PDF scans | <strong>Gray dots:</strong> Boreholes without PDFs</p>"),
-            HTMLWidget("<p><em>Borehole points appear when zoomed in (zoom level 8+). Use edit tool to modify selection.</em></p>"),
+            HTMLWidget("<p><strong>Layer:</strong> Boreholes are rendered via the BGS WMS service for smooth performance.</p>"),
+            HTMLWidget("<p><em>Use the rectangle tool to select your area. Use the edit tool to modify selection.</em></p>"),
             map_output,
             info_output,
             confirm_button
