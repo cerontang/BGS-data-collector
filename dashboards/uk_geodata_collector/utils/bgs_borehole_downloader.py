@@ -1,14 +1,44 @@
 import os
 import json
+import io
+import base64
+import zipfile
+import tempfile
 import pandas as pd
 import time
 import requests
 import atexit
-from IPython.display import display, HTML
-from ipyleaflet import Map, basemaps, basemap_to_tiles, DrawControl, LayerGroup, CircleMarker, Popup
+from IPython.display import display, HTML, FileLink
+from ipyleaflet import (
+    Map,
+    WMSLayer,
+    basemaps,
+    basemap_to_tiles,
+    projections,
+    DrawControl,
+    LayerGroup,
+    CircleMarker,
+    Popup,
+    ScaleControl,
+    FullScreenControl,
+    LayersControl
+)
 from ipywidgets import Layout, Button, Output, VBox, HTML as HTMLWidget
 from pathlib import Path
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from tornado.ioloop import IOLoop
+
+# Import geology map downloader (pure Python implementation)
+from .bgs_geologymap_downloader import (
+    export_geology_maps_for_bbox,
+    create_geology_maps_zip,
+    get_geology_maps_for_bbox,
+    collect_geology_maps_to_memory,
+    compute_bbox_centroid,
+    SERIES_LABELS as GEOLOGY_SERIES_LABELS_NEW,
+    SERIES_CODES as GEOLOGY_SERIES_NEW
+)
 
 # Global variables
 selected_bbox = None
@@ -23,6 +53,27 @@ last_bounds = None
 last_zoom = 0
 borehole_cache = {}
 update_timer = None
+DEBUG = False
+_ioloop = None
+_view_dirty = False
+_last_view_change_ts = 0.0
+_idle_poll_handle = None
+_fetch_inflight = False
+_pending_fetch = False
+_request_seq = 0
+_last_requested_seq = 0
+_last_applied_seq = 0
+_markers_by_ref = {}
+_fetch_executor = None
+
+GEOLOGY_SERIES = ["E50k", "S50k", "Old1inch", "25k", "10k"]
+GEOLOGY_SERIES_LABELS = {
+    "E50k": "England & Wales 1:50k",
+    "S50k": "Scotland 1:50k",
+    "Old1inch": "Old Series 1 inch",
+    "25k": "1:25k Classical areas",
+    "10k": "National Grid 1:10k"
+}
 
 
 def get_downloads_path():
@@ -96,11 +147,9 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
     try:
         # Don't show boreholes if zoomed out too far
         if zoom_level < 8:
+            last_bounds = bounds_data
+            last_zoom = zoom_level
             return []
-
-        # Check if we can use cached data or skip update
-        if (zoom_level == last_zoom and bounds_are_similar(bounds_data, last_bounds)):
-            return None  # No update needed
 
         # bounds_data should be in format [[south, west], [north, east]]
         if not bounds_data or len(bounds_data) != 2 or len(bounds_data[0]) != 2:
@@ -113,8 +162,23 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
         if not (-90 <= south <= 90 and -90 <= north <= 90 and -180 <= west <= 180 and -180 <= east <= 180):
             return []
 
-        # Create cache key
-        cache_key = f"{south:.3f},{west:.3f},{north:.3f},{east:.3f}_{zoom_level}"
+        # Create cache key with quantized bounds for better reuse at each zoom
+        if zoom_level >= 15:
+            step = 0.005
+        elif zoom_level >= 12:
+            step = 0.01
+        elif zoom_level >= 10:
+            step = 0.02
+        else:
+            step = 0.05
+
+        def quantize(value, step_size):
+            return round(value / step_size) * step_size
+
+        cache_key = (
+            f"{quantize(south, step):.3f},{quantize(west, step):.3f},"
+            f"{quantize(north, step):.3f},{quantize(east, step):.3f}_{zoom_level}"
+        )
 
         # Check cache first
         if cache_key in borehole_cache:
@@ -135,10 +199,10 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
 
         # Adjust limit based on zoom level
         limit = 500
-        if zoom_level >= 12:
-            limit = 1000
-        elif zoom_level >= 15:
+        if zoom_level >= 15:
             limit = 1500
+        elif zoom_level >= 12:
+            limit = 1000
 
         base_url = "https://ogcapi.bgs.ac.uk"
         endpoint = "/collections/onshoreboreholeindex/items"
@@ -212,6 +276,221 @@ def fetch_boreholes_for_current_view(bounds_data, zoom_level):
         return []
 
 
+def _debug(message):
+    if not DEBUG:
+        return
+    try:
+        if map_output is not None:
+            with map_output:
+                print(message)
+        else:
+            print(message)
+    except Exception:
+        print(message)
+
+
+def _clear_boreholes():
+    global _markers_by_ref
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    with map_widget.hold_sync(), borehole_layer.hold_sync():
+        borehole_layer.clear_layers()
+        _markers_by_ref.clear()
+
+
+def _mark_view_dirty(change=None):
+    global _view_dirty, _last_view_change_ts
+    _view_dirty = True
+    _last_view_change_ts = time.monotonic()
+
+
+def _idle_poll_tick():
+    global _idle_poll_handle
+
+    if _ioloop is None:
+        return
+
+    now = time.monotonic()
+    if _view_dirty and (now - _last_view_change_ts) > 0.30:
+        _maybe_schedule_fetch("idle")
+
+    _idle_poll_handle = _ioloop.call_later(0.25, _idle_poll_tick)
+
+
+def _maybe_schedule_fetch(reason: str, force: bool = False):
+    global _view_dirty, _fetch_inflight, _pending_fetch
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    if not force and not _view_dirty:
+        return
+
+    zoom = map_widget.zoom
+    if zoom < 8:
+        _view_dirty = False
+        _pending_fetch = False
+        _clear_boreholes()
+        return
+
+    if _fetch_inflight:
+        _pending_fetch = True
+        return
+
+    _view_dirty = False
+    _start_fetch_for_current_view(reason)
+
+
+def _start_fetch_for_current_view(reason: str):
+    global _ioloop, _fetch_executor, _fetch_inflight, _pending_fetch
+    global _request_seq, _last_requested_seq
+
+    if map_widget is None or borehole_layer is None:
+        return
+
+    if _ioloop is None:
+        _ioloop = IOLoop.current()
+
+    if _fetch_executor is None:
+        _fetch_executor = ThreadPoolExecutor(max_workers=1)
+
+    bounds = map_widget.bounds
+    zoom = map_widget.zoom
+
+    if zoom < 8:
+        _clear_boreholes()
+        return
+
+    _request_seq += 1
+    seq = _request_seq
+    _last_requested_seq = seq
+    _fetch_inflight = True
+    _pending_fetch = False
+
+    _debug(f"[boreholes] fetch start seq={seq} zoom={zoom} reason={reason}")
+
+    def worker():
+        boreholes = fetch_boreholes_for_current_view(bounds, zoom)
+        if _ioloop is None:
+            return
+        _ioloop.add_callback(lambda: _apply_fetch_result(seq, boreholes, zoom, bounds))
+
+    _fetch_executor.submit(worker)
+
+
+def _apply_fetch_result(seq: int, boreholes, zoom_level: int, bounds):
+    global _fetch_inflight, _pending_fetch, _last_applied_seq, _last_requested_seq
+    global _markers_by_ref, borehole_layer, map_widget
+
+    if seq < _last_applied_seq or seq != _last_requested_seq:
+        _fetch_inflight = False
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if map_widget is None or borehole_layer is None:
+        _fetch_inflight = False
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if boreholes is None:
+        boreholes = []
+
+    current_zoom = map_widget.zoom
+    if current_zoom < 8 or not boreholes:
+        _clear_boreholes()
+        _last_applied_seq = seq
+        _fetch_inflight = False
+        _debug(f"[boreholes] apply seq={seq} zoom={current_zoom} count=0 pending={_pending_fetch}")
+        if _pending_fetch:
+            _pending_fetch = False
+            _maybe_schedule_fetch("pending", force=True)
+        return
+
+    if len(boreholes) > 1500:
+        boreholes = boreholes[:1500]
+
+    new_refs = set()
+    for borehole in boreholes:
+        ref = str(borehole.get("reference", "Unknown"))
+        new_refs.add(ref)
+
+    with map_widget.hold_sync(), borehole_layer.hold_sync():
+        # Remove markers no longer needed
+        for ref in list(_markers_by_ref.keys()):
+            if ref not in new_refs:
+                try:
+                    borehole_layer.remove_layer(_markers_by_ref[ref])
+                except Exception:
+                    pass
+                _markers_by_ref.pop(ref, None)
+
+        # Add or update markers for each borehole
+        for borehole in boreholes:
+            ref = str(borehole.get("reference", "Unknown"))
+            lat, lng = borehole.get("lat"), borehole.get("lng")
+            if lat is None or lng is None:
+                continue
+
+            pdf_available = borehole.get("pdf_available", "Not Available")
+            fill_color = "#1f78b4" if pdf_available == "Available" else "#cccccc"
+
+            marker = _markers_by_ref.get(ref)
+            if marker is None:
+                marker = CircleMarker(
+                    location=(lat, lng),
+                    radius=3,
+                    color="#000",
+                    weight=1,
+                    fill_color=fill_color,
+                    fill_opacity=0.8,
+                    opacity=1
+                )
+                _markers_by_ref[ref] = marker
+                borehole_layer.add_layer(marker)
+            else:
+                marker.location = (lat, lng)
+                marker.fill_color = fill_color
+
+            if current_zoom >= 12:
+                popup_content = f"""
+                <div style="width: 200px;">
+                    <strong>Reference:</strong> {ref}<br>
+                    <strong>Name:</strong> {borehole.get('name', 'Unknown')}<br>
+                    <strong>PDF:</strong> {pdf_available}
+                </div>
+                """
+                if getattr(marker, "popup", None) is None:
+                    marker.popup = Popup(
+                        location=(lat, lng),
+                        child=HTMLWidget(popup_content),
+                        close_button=True,
+                        auto_close=True,
+                        close_on_escape_key=True
+                    )
+                else:
+                    try:
+                        marker.popup.child.value = popup_content
+                        marker.popup.location = (lat, lng)
+                    except Exception:
+                        pass
+            else:
+                if getattr(marker, "popup", None) is not None:
+                    marker.popup = None
+
+    _last_applied_seq = seq
+    _fetch_inflight = False
+    _debug(f"[boreholes] apply seq={seq} zoom={current_zoom} count={len(boreholes)} pending={_pending_fetch}")
+    if _pending_fetch:
+        _pending_fetch = False
+        _maybe_schedule_fetch("pending", force=True)
+
+
 def update_boreholes_on_map():
     """Update boreholes displayed on the map based on current view"""
     global map_widget, borehole_layer
@@ -219,89 +498,20 @@ def update_boreholes_on_map():
     if map_widget is None or borehole_layer is None:
         return
 
-    try:
-        # Get current map bounds and zoom
-        bounds = map_widget.bounds
-        zoom = map_widget.zoom
-
-        # Fetch boreholes for current view
-        boreholes = fetch_boreholes_for_current_view(bounds, zoom)
-
-        if boreholes is None:
-            return  # No update needed
-
-        if not boreholes:
-            # Clear markers if no boreholes or zoomed out too far
-            borehole_layer.clear_layers()
-            return
-
-        # Clear existing markers
-        borehole_layer.clear_layers()
-
-        # Add markers for each borehole
-        for borehole in boreholes:
-            try:
-                lat, lng = borehole['lat'], borehole['lng']
-
-                # Create a marker with color based on PDF availability
-                color = "#1f78b4" if borehole['pdf_available'] == 'Available' else "#cccccc"
-
-                marker = CircleMarker(
-                    location=(lat, lng),
-                    radius=3,
-                    color="#000",
-                    weight=1,
-                    fill_color=color,
-                    fill_opacity=0.8,
-                    opacity=1
-                )
-
-                # Add popup with borehole information (only if zoomed in enough)
-                if zoom >= 12:
-                    popup_content = f"""
-                    <div style="width: 200px;">
-                        <strong>Reference:</strong> {borehole['reference']}<br>
-                        <strong>Name:</strong> {borehole['name']}<br>
-                        <strong>PDF:</strong> {borehole['pdf_available']}
-                    </div>
-                    """
-
-                    popup = Popup(
-                        location=(lat, lng),
-                        child=HTMLWidget(popup_content),
-                        close_button=True,
-                        auto_close=True,
-                        close_on_escape_key=True
-                    )
-
-                    marker.popup = popup
-
-                borehole_layer.add_layer(marker)
-
-            except Exception as e:
-                continue  # Skip problematic markers
-
-    except Exception as e:
-        pass  # Reduced error logging
+    _mark_view_dirty()
+    _maybe_schedule_fetch("manual", force=True)
 
 
 def debounced_update():
-    """Debounced update function"""
-    global update_timer
-
-    # Cancel existing timer
-    if update_timer:
-        update_timer.cancel()
-
-    # Set new timer
-    update_timer = threading.Timer(0.8, update_boreholes_on_map)
-    update_timer.daemon = True
-    update_timer.start()
+    """Debounced update function (idle-based scheduling)"""
+    _mark_view_dirty()
 
 
 def create_map_widget():
     """Create an interactive map widget for the notebook"""
     global map_widget, draw_control, map_output, borehole_layer
+    global _ioloop, _markers_by_ref, _idle_poll_handle, _view_dirty, _last_view_change_ts
+    global _fetch_inflight, _pending_fetch, _request_seq, _last_requested_seq, _last_applied_seq
 
     # Output widget to display the map
     map_output = Output(layout=Layout(width='100%', height='500px', overflow='hidden'))
@@ -309,12 +519,31 @@ def create_map_widget():
     with map_output:
         # Base map
         map_widget = Map(
-            center=(52.5, -1.5),
+            center=(54.5, -3.5),
             zoom=6,
             scroll_wheel_zoom=True,
-            basemap=basemap_to_tiles(basemaps.OpenStreetMap.Mapnik),
+            crs=projections.EPSG4326,
+            basemap=basemap_to_tiles(basemaps.NASAGIBS.ModisTerraTrueColorCR),
             layout=Layout(width='100%', height='500px')
         )
+
+        # Stop any previous idle polling from earlier vector-based sessions
+        if _idle_poll_handle is not None and _ioloop is not None:
+            try:
+                _ioloop.remove_timeout(_idle_poll_handle)
+            except Exception:
+                pass
+            _idle_poll_handle = None
+
+        _ioloop = None
+        _markers_by_ref = {}
+        _view_dirty = False
+        _last_view_change_ts = 0.0
+        _fetch_inflight = False
+        _pending_fetch = False
+        _request_seq = 0
+        _last_requested_seq = 0
+        _last_applied_seq = 0
 
         # Initialize the draw control for rectangles
         draw_control = DrawControl(
@@ -327,27 +556,40 @@ def create_map_widget():
             edit=True
         )
 
-        # Create a layer group for boreholes
-        borehole_layer = LayerGroup()
+        # Base map via WMS to avoid cloudy satellite imagery in EPSG:4326
+        osm_wms_url = "https://ows.terrestris.de/osm/service?"
+        base_layer = WMSLayer(
+            url=osm_wms_url,
+            layers="OSM-WMS",
+            format="image/png",
+            transparent=False,
+            attribution="© OpenStreetMap contributors",
+            name="OpenStreetMap (WMS)"
+        )
+        map_widget.add_layer(base_layer)
+
+        # --- Use BGS WMS Layer for smooth rendering ---
+        # Use the dedicated GeoIndex onshore boreholes service to mirror the portal view
+        bgs_wms_url = (
+            "https://map.bgs.ac.uk/arcgis/services/GeoIndex_Onshore/boreholes/MapServer/WmsServer"
+        )
+
+        borehole_layer = WMSLayer(
+            url=bgs_wms_url,
+            layers="Borehole.records",
+            format="image/png",
+            transparent=True,
+            attribution="British Geological Survey",
+            name="BGS Boreholes (Zoom in to view)"
+        )
+
         map_widget.add_layer(borehole_layer)
+        # ------------------------------------------------
+
         map_widget.add_control(draw_control)
-
-        # Set up event handlers for map interaction with reduced frequency
-        def handle_interaction(change):
-            debounced_update()
-
-        # Connect the event handlers
-        map_widget.observe(handle_interaction, names='bounds')
-        map_widget.observe(handle_interaction, names='zoom')
-
-        # Initial load of boreholes after map is ready
-        def initial_load():
-            time.sleep(1.5)
-            update_boreholes_on_map()
-
-        thread = threading.Thread(target=initial_load)
-        thread.daemon = True
-        thread.start()
+        map_widget.add_control(ScaleControl(position='bottomleft'))
+        map_widget.add_control(FullScreenControl())
+        map_widget.add_control(LayersControl(position='topright'))
 
         display(map_widget)
 
@@ -472,8 +714,8 @@ def launch_map():
         # Put all components together
         map_container = VBox([
             HTMLWidget("<h3>Navigate the map to see borehole locations, then draw a rectangle to select your area</h3>"),
-            HTMLWidget("<p><strong>Blue dots:</strong> Boreholes with PDF scans | <strong>Gray dots:</strong> Boreholes without PDFs</p>"),
-            HTMLWidget("<p><em>Borehole points appear when zoomed in (zoom level 8+). Use edit tool to modify selection.</em></p>"),
+            HTMLWidget("<p><strong>Layer:</strong> Boreholes are rendered via the BGS WMS service for smooth performance.</p>"),
+            HTMLWidget("<p><em>Use the rectangle tool to select your area. Use the edit tool to modify selection.</em></p>"),
             map_output,
             info_output,
             confirm_button
@@ -660,6 +902,321 @@ def download_pdf(url, output_path=None):
         return False, f"Failed to download PDF: {e}", None
     except Exception as e:
         return False, f"An error occurred: {e}", None
+
+
+def _html_download_button(bytes_data: bytes, filename: str, mime: str, button_text: str) -> HTMLWidget:
+    """Return an HTML widget with a download button driven by a base64 data URL."""
+    b64 = base64.b64encode(bytes_data).decode()
+    html = f"""
+    <a download="{filename}" href="data:{mime};base64,{b64}">
+      <button class="p-Widget jupyter-widgets jupyter-button widget-button mod-warning">{button_text}</button>
+    </a>
+    """
+    return HTMLWidget(html)
+
+
+def dataframe_download_button(df: pd.DataFrame, filename: str = "borehole_data.csv", button_text: str = "Download CSV") -> HTMLWidget:
+    """Create an HTML download button for a DataFrame as CSV in memory."""
+    buf = io.BytesIO()
+    df.to_csv(buf, index=False)
+    buf.seek(0)
+    return _html_download_button(buf.read(), filename, "text/csv", button_text)
+
+
+def build_zip_in_memory(named_blobs: list[tuple[str, bytes]]) -> bytes:
+    """Create an in-memory ZIP archive from (filename, bytes) pairs."""
+    mem = io.BytesIO()
+    with zipfile.ZipFile(mem, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in named_blobs:
+            safe = str(name).replace("/", "_").replace("\\", "_").replace(":", "_")
+            zf.writestr(safe, data)
+    mem.seek(0)
+    return mem.read()
+
+
+def maybe_dataurl_or_filelink(zip_bytes: bytes, filename: str, size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) - data URL for small files else FileLink."""
+    mb = len(zip_bytes) / (1024 * 1024)
+    if mb <= size_threshold_mb:
+        return _html_download_button(zip_bytes, filename, "application/zip", f"Download {filename}"), True
+
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_path = tmp_dir / filename
+    with open(tmp_path, "wb") as fh:
+        fh.write(zip_bytes)
+
+    link_html = FileLink(tmp_path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>ZIP is large (~{mb:.1f} MB). Saved to {tmp_path}. Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(tmp_path)
+    return widget, False
+
+
+def file_download_widget(file_path: str, button_text: str, mime: str = "application/pdf", size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) for a single file download."""
+    path = Path(file_path)
+    if not path.exists():
+        widget = HTMLWidget(f"<div>File not found: {path}</div>")
+        return widget, False
+
+    size_mb = path.stat().st_size / (1024 * 1024)
+    if size_mb <= size_threshold_mb:
+        return _html_download_button(path.read_bytes(), path.name, mime, button_text), True
+
+    link_html = FileLink(path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>File is large (~{size_mb:.1f} MB). Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(path)
+    return widget, False
+
+
+def zip_download_widget_from_files(file_paths, zip_name: str, size_threshold_mb: int = 50):
+    """Return (widget, used_data_url) for a ZIP of file paths."""
+    total_size = 0
+    existing_paths = []
+    for path in file_paths:
+        if os.path.exists(path):
+            existing_paths.append(path)
+            total_size += os.path.getsize(path)
+
+    if not existing_paths:
+        widget = HTMLWidget("<div>No files available to zip.</div>")
+        return widget, False
+
+    total_mb = total_size / (1024 * 1024)
+    if total_mb <= size_threshold_mb:
+        named_blobs = [(Path(p).name, Path(p).read_bytes()) for p in existing_paths]
+        zip_bytes = build_zip_in_memory(named_blobs)
+        return maybe_dataurl_or_filelink(zip_bytes, zip_name, size_threshold_mb=size_threshold_mb)
+
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_path = tmp_dir / zip_name
+    with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in existing_paths:
+            safe = Path(path).name.replace("/", "_").replace("\\", "_").replace(":", "_")
+            zf.write(path, arcname=safe)
+
+    link_html = FileLink(tmp_path).repr_html_()
+    widget = HTMLWidget(
+        f'<div>ZIP is large (~{total_mb:.1f} MB). Saved to {tmp_path}. Use link: {link_html}</div>'
+    )
+    widget.temp_path = str(tmp_path)
+    return widget, False
+
+
+def export_geology_maps(
+    bbox=None,
+    status_callback=None,
+    series=None,
+    include_all_editions=False,
+    max_width=4000,
+    max_maps=None,
+    delay_ms=750,
+    out_dir=None
+):
+    """
+    Export geology map PDFs for the centroid of a bbox.
+
+    This uses the pure Python implementation to query the BGS Maps Portal API,
+    download high-resolution map images, and convert them to PDF.
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        status_callback: Optional callback for progress updates
+        series: List of series codes to search (default: all)
+        include_all_editions: Include all editions, not just latest
+        max_width: Maximum image width in pixels (default: 4000)
+        max_maps: Maximum number of maps to download
+        delay_ms: Delay between downloads in milliseconds
+        out_dir: Output directory
+
+    Returns:
+        Tuple of (DataFrame, pdf_paths, error_message)
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return None, [], "No bounding box selected. Please draw a rectangle and confirm."
+
+    # Use default series if not specified
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    # Set output directory
+    if out_dir is None:
+        out_dir = Path.cwd() / "exports" / "bgs_geology"
+    out_dir = Path(out_dir)
+
+    # Use the Python implementation
+    summary, pdf_paths, error = export_geology_maps_for_bbox(
+        bbox=bbox,
+        series_codes=series,
+        latest_only=not include_all_editions,
+        max_width=max_width,
+        max_maps=max_maps,
+        output_dir=out_dir,
+        delay_ms=delay_ms,
+        status_callback=status_callback
+    )
+
+    if error:
+        return None, [], error
+
+    if not summary:
+        return pd.DataFrame(), [], "No geology maps matched this location."
+
+    # Convert summary to DataFrame
+    df = pd.DataFrame(summary)
+
+    # Add series labels if needed
+    if not df.empty and "seriesCode" in df.columns:
+        if "seriesTitle" not in df.columns:
+            df["seriesTitle"] = df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+        else:
+            df["seriesTitle"] = df["seriesTitle"].fillna("")
+            df["seriesTitle"] = df["seriesTitle"].mask(
+                df["seriesTitle"] == "",
+                df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+            )
+
+    return df, pdf_paths, None
+
+
+def create_geology_zip(pdf_paths, zip_name=None):
+    """
+    Create a ZIP archive of geology map PDFs.
+
+    Args:
+        pdf_paths: List of PDF file paths
+        zip_name: Optional name for the ZIP file
+
+    Returns:
+        Tuple of (zip_bytes, zip_filename)
+    """
+    return create_geology_maps_zip(pdf_paths, zip_name)
+
+
+def collect_geology_pdfs_to_memory(
+    bbox=None,
+    series=None,
+    include_all_editions=False,
+    max_width=4000,
+    max_maps=None,
+    delay_ms=750,
+    status_callback=None,
+    debug=False
+):
+    """
+    Collect geology map PDFs into memory for browser download.
+
+    This follows the same pattern as borehole PDF collection - PDFs are
+    fetched into memory as (filename, bytes) tuples.
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        series: List of series codes to search
+        include_all_editions: Include all editions, not just latest
+        max_width: Maximum image width in pixels
+        max_maps: Maximum number of maps to download
+        delay_ms: Delay between downloads in milliseconds
+        status_callback: Optional callback for progress updates
+        debug: If True, print detailed debug information about coordinate conversion and map matching
+
+    Returns:
+        Tuple of (named_blobs, summary_df, failed_count, error_message)
+        - named_blobs: List of (filename, pdf_bytes) tuples
+        - summary_df: DataFrame with map info
+        - failed_count: Number of failed downloads
+        - error_message: Error string or None
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return [], None, 0, "No bounding box selected. Please draw a rectangle and confirm."
+
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    named_blobs, summary, failed, error = collect_geology_maps_to_memory(
+        bbox=bbox,
+        series_codes=series,
+        latest_only=not include_all_editions,
+        max_width=max_width,
+        max_maps=max_maps,
+        delay_ms=delay_ms,
+        status_callback=status_callback,
+        debug=debug
+    )
+
+    if error:
+        return [], None, 0, error
+
+    # Convert summary to DataFrame
+    summary_df = pd.DataFrame(summary) if summary else pd.DataFrame()
+
+    # Add series labels if needed
+    if not summary_df.empty and "seriesCode" in summary_df.columns:
+        if "seriesTitle" not in summary_df.columns:
+            summary_df["seriesTitle"] = summary_df["seriesCode"].map(GEOLOGY_SERIES_LABELS).fillna("")
+
+    return named_blobs, summary_df, failed, None
+
+
+def preview_geology_maps(bbox=None, series=None, status_callback=None):
+    """
+    Preview available geology maps for a bounding box (without downloading).
+
+    Args:
+        bbox: Tuple of (min_lng, min_lat, max_lng, max_lat) or None to use selected bbox
+        series: List of series codes to search
+        status_callback: Optional callback for progress updates
+
+    Returns:
+        Tuple of (map_list, error_message)
+    """
+    if bbox is None:
+        bbox = get_selected_bbox()
+    if bbox is None:
+        return None, "No bounding box selected. Please draw a rectangle and confirm."
+
+    if series is None:
+        series = GEOLOGY_SERIES_NEW
+
+    return get_geology_maps_for_bbox(bbox, series, status_callback)
+
+
+def collect_available_pdfs_to_memory(status_callback=None, limit=None):
+    """Fetch available PDFs into memory, returning ([(filename, bytes)], failed_count)."""
+    df = get_current_data()
+    if df is None or len(df) == 0:
+        return [], 0
+
+    pdf_df = df[df['pdf_available'] == "Available"]
+    if limit is not None:
+        pdf_df = pdf_df.head(limit)
+
+    named_blobs = []
+    failed = 0
+    total = len(pdf_df)
+
+    for _, row in pdf_df.iterrows():
+        ref = str(row.get('reference', 'borehole'))
+        url = row.get('scan_url')
+        if status_callback:
+            status_callback(f"Fetching {ref} ({len(named_blobs) + 1}/{total})")
+
+        ok, _, data = download_pdf(url)
+        if ok and data:
+            filename = f"{ref}.pdf"
+            named_blobs.append((filename, data))
+        else:
+            failed += 1
+
+        time.sleep(0.1)
+
+    return named_blobs, failed
 
 
 def save_dataframe_to_csv(df, filepath):
